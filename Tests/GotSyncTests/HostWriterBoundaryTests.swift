@@ -581,6 +581,40 @@ extension HostEngineTests {
         XCTAssertGreaterThan(try XCTUnwrap(a.hostView).revision, startRevision)
         subscription.cancel()
     }
+
+    func testSettledRevisionIsPublishedAfterSubscriberObservesBusyRead() async throws {
+        let (a, _) = try await completedPair()
+        try await wait("quiescent") { a.hostView?.isQuiescent == true }
+        a.applicationDidEnterBackground()
+        try await wait("settled") { a.hostView?.journalSettled == true }
+
+        let journal = try store(a)
+        var gate: CheckedContinuation<Void, Never>?
+        journal.deliveryGateForTesting = { name in
+            if name == "incoming" { await withCheckedContinuation { gate = $0 } }
+        }
+        let reading = Task { try await journal.incoming(after: nil, limit: 1) }
+        try await until { gate != nil }
+
+        // Subscribe while the read is paused: the initial event shows journalSettled == false.
+        var snapshots: [(revision: UInt64, settled: Bool)] = []
+        let subscription = Task { @MainActor in
+            for await revision in a.hostViewChanges() {
+                snapshots.append((revision, a.hostView?.journalSettled ?? false))
+            }
+        }
+        try await until { !snapshots.isEmpty }
+        XCTAssertEqual(snapshots.first?.settled, false)
+        let observedCount = snapshots.count
+
+        // Releasing the read must publish a new settled revision so the subscriber does not stall.
+        journal.deliveryGateForTesting = nil
+        gate?.resume()
+        _ = try await reading.value
+        try await until { snapshots.count > observedCount && snapshots.last?.settled == true }
+        XCTAssertGreaterThan(try XCTUnwrap(snapshots.last?.revision), try XCTUnwrap(snapshots.first?.revision))
+        subscription.cancel()
+    }
 }
 
 private func XCTUnwrapAsync<T>(_ value: T?, file: StaticString = #filePath, line: UInt = #line) async throws -> T {

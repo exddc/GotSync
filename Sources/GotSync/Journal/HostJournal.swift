@@ -71,6 +71,13 @@ public final class HostJournal {
     var receivedVector: [Data: UInt64] { snapshot.received }
     /// No accepted command waits for its outcome.
     var isSettled: Bool { settled == admitted }
+    /// Records that a subscriber observed this journal while unsettled so the final
+    /// settlement still publishes once the queue drains, even if only reads were queued.
+    func noteUnsettledObserved() {
+        if !isSettled {
+            publishedUnsettled = true
+        }
+    }
     /// An accepted intake, which may add origins, has no outcome yet.
     var isIntakeOutstanding: Bool { !intakeTickets.isEmpty }
     var isClosed: Bool { fence == .closed }
