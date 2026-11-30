@@ -3791,4 +3791,47 @@ extension SyncEngineMLSTests {
         let stored = try await XCTUnwrapAsync(reopened.mlsSessionForTesting).groupProfile()
         XCTAssertEqual(stored, tenDeviceProfile.descriptor)
     }
+
+    func testApplicationDidResignActiveSlowsPollingWithoutGoingOfflineAndBecomeActiveRestoresIt() async throws {
+        let host = engine("resign-host")
+        let joiner = engine("resign-joiner")
+        try await pair(host, joiner)
+        try await wait("both synced") { host.phase == .synced && joiner.phase == .synced }
+
+        XCTAssertEqual(host.syncInterval, .milliseconds(50))
+        host.applicationDidResignActive(syncInterval: .seconds(60))
+        XCTAssertEqual(host.syncInterval, .seconds(60))
+        XCTAssertEqual(host.phase, .synced, "resigning active should not mark desktop sync offline")
+
+        // Let any in-flight cycle settle, then verify polling stops firing at the 50 ms cadence.
+        try await Task.sleep(for: .milliseconds(120))
+        let session = try XCTUnwrap(host.mlsSessionForTesting)
+        let startedWhileIdle = session.operationCount.started
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertEqual(
+            session.operationCount.started,
+            startedWhileIdle,
+            "resigned engine kept polling at the active 50 ms cadence"
+        )
+
+        // A remote mutation arrives while host is resigned; reactivating restores the active
+        // interval and pulls it immediately without waiting 60 s.
+        XCTAssertTrue(joiner.addTask(title: "Arrived while resigned"))
+        try await wait("joiner uploaded") { joiner.pendingMailboxOperationCount == 0 }
+        host.applicationDidBecomeActive()
+        XCTAssertEqual(host.syncInterval, .milliseconds(50))
+        try await wait("host received task on reactivation") {
+            host.tasks.contains { $0.title?.value == "Arrived while resigned" }
+        }
+    }
+
+    func testSetSyncIntervalClampsBoundsAndUpdatesCadence() async throws {
+        let host = engine("interval-host")
+        host.setSyncInterval(.milliseconds(1))
+        XCTAssertEqual(host.syncInterval, .milliseconds(50))
+        host.setSyncInterval(.seconds(10_000))
+        XCTAssertEqual(host.syncInterval, .seconds(3_600))
+        host.setSyncInterval(.seconds(5))
+        XCTAssertEqual(host.syncInterval, .seconds(5))
+    }
 }

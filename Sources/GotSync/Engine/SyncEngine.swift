@@ -412,7 +412,11 @@ public final class SyncEngine {
     private var hostSessionRevisionBase: UInt64 = 0
     private(set) var checkpoint: ReplicationCheckpoint? { didSet { publishState() } }
     private let pairingRetryDelayNanoseconds: UInt64
-    private let syncIntervalNanoseconds: UInt64
+    private var activeSyncIntervalNanoseconds: UInt64
+    private var inactiveSyncIntervalNanoseconds: UInt64?
+    private var currentSyncIntervalNanoseconds: UInt64 {
+        inactiveSyncIntervalNanoseconds ?? activeSyncIntervalNanoseconds
+    }
     private let approvalTimeoutNanoseconds: UInt64
     private let provisionalMemberWindow: TimeInterval
     private let departureRetryDelayNanoseconds: ClosedRange<UInt64>
@@ -450,6 +454,7 @@ public final class SyncEngine {
     /// because only it may adopt or discard the session that attempt used.
     private var joinSettlementTask: Task<Void, Never>?
     private var syncLoopTask: Task<Void, Never>?
+    private var syncLoopID: UUID?
     private var syncCycleTask: Task<Void, Never>?
     private var backgroundFlushTask: Task<Void, Never>?
     private var departureTask: Task<Void, Never>?
@@ -526,7 +531,7 @@ public final class SyncEngine {
             ?? RelayPairingRendezvous(url: configuration.endpoints.relayURL, policy: configuration.endpointPolicy)
         self.backgroundMailboxScheduler = backgroundMailboxScheduler ?? NoopBackgroundMailboxScheduler()
         self.pairingRetryDelayNanoseconds = pairingRetryDelayNanoseconds
-        self.syncIntervalNanoseconds = syncIntervalNanoseconds
+        self.activeSyncIntervalNanoseconds = syncIntervalNanoseconds
         self.approvalTimeoutNanoseconds = approvalTimeoutNanoseconds
         self.departureRetryDelayNanoseconds = departureRetryDelayNanoseconds
         self.provisionalMemberWindow = provisionalMemberWindow
@@ -1890,7 +1895,55 @@ public final class SyncEngine {
         backgroundFlushTask?.cancel()
     }
 
+    /// The active polling interval currently used by the foreground sync loop.
+    public var syncInterval: Duration {
+        .nanoseconds(Int64(min(currentSyncIntervalNanoseconds, UInt64(Int64.max))))
+    }
+
+    private static let minimumSyncIntervalNanoseconds: UInt64 = 50_000_000
+    private static let maximumSyncIntervalNanoseconds: UInt64 = 3_600_000_000_000
+
+    private static func clampedIntervalNanoseconds(_ interval: Duration) -> UInt64 {
+        let components = interval.components
+        guard components.seconds >= 0, components.attoseconds >= 0 else {
+            return minimumSyncIntervalNanoseconds
+        }
+        let seconds = UInt64(components.seconds)
+        let nanosFromAtto = UInt64(components.attoseconds / 1_000_000_000)
+        let (product, overflow1) = seconds.multipliedReportingOverflow(by: 1_000_000_000)
+        if overflow1 { return maximumSyncIntervalNanoseconds }
+        let (total, overflow2) = product.addingReportingOverflow(nanosFromAtto)
+        if overflow2 { return maximumSyncIntervalNanoseconds }
+        return min(max(total, minimumSyncIntervalNanoseconds), maximumSyncIntervalNanoseconds)
+    }
+
+    /// Updates the active polling interval for the foreground sync loop.
+    /// Values are clamped to `[50ms, 1h]`.
+    public func setSyncInterval(_ interval: Duration) {
+        let clamped = Self.clampedIntervalNanoseconds(interval)
+        guard clamped != activeSyncIntervalNanoseconds else { return }
+        activeSyncIntervalNanoseconds = clamped
+        if inactiveSyncIntervalNanoseconds == nil, syncLoopTask != nil {
+            restartSyncLoop(requestImmediately: false)
+        }
+    }
+
+    /// Reduces polling frequency while the app stays resident in the background
+    /// (such as a macOS app with a menu bar item or inactive window) without
+    /// taking sync offline. Calling `applicationDidBecomeActive()` restores the
+    /// active interval and triggers an immediate sync cycle.
+    public func applicationDidResignActive(syncInterval: Duration = .seconds(30)) {
+        let clamped = Self.clampedIntervalNanoseconds(syncInterval)
+        guard inactiveSyncIntervalNanoseconds != clamped else { return }
+        inactiveSyncIntervalNanoseconds = clamped
+        if syncLoopTask != nil {
+            restartSyncLoop(requestImmediately: false)
+        }
+    }
+
     public func applicationDidBecomeActive() {
+        let wasResigned = inactiveSyncIntervalNanoseconds != nil
+        inactiveSyncIntervalNanoseconds = nil
         appIsActive = true
         resumeStoppedHostLaunch()
         backgroundFlushTask?.cancel()
@@ -1899,14 +1952,20 @@ public final class SyncEngine {
         if isPaired {
             isHistoryBlocked = false
             nextSyncAttemptAt = .distantPast
-            startSyncLoop()
+            if wasResigned, syncLoopTask != nil {
+                restartSyncLoop(requestImmediately: true)
+            } else {
+                startSyncLoop()
+            }
         }
     }
 
     public func applicationDidEnterBackground() {
+        inactiveSyncIntervalNanoseconds = nil
         appIsActive = false
         syncLoopTask?.cancel()
         syncLoopTask = nil
+        syncLoopID = nil
         guard isPaired, pairingTask == nil, !isHistoryBlocked, !isHeldSyncStateUnreadable else {
             return
         }
@@ -2004,6 +2063,8 @@ public final class SyncEngine {
         retentionCorroborations = [:]
         retentionCorroborationRecipients = []
         syncLoopTask = nil
+        syncLoopID = nil
+        inactiveSyncIntervalNanoseconds = nil
         syncCycleTask = nil
         syncCycleID = nil
         backgroundFlushTask = nil
@@ -2962,7 +3023,14 @@ public final class SyncEngine {
         }
     }
 
-    private func startSyncLoop() {
+    private func restartSyncLoop(requestImmediately: Bool) {
+        syncLoopTask?.cancel()
+        syncLoopTask = nil
+        syncLoopID = nil
+        startSyncLoop(requestImmediately: requestImmediately)
+    }
+
+    private func startSyncLoop(requestImmediately: Bool = true) {
         guard
             appIsActive,
             hasDurableStorage,
@@ -2974,18 +3042,25 @@ public final class SyncEngine {
         else {
             return
         }
-        requestSyncCycle(force: true)
+        if requestImmediately {
+            requestSyncCycle(force: true)
+        }
         guard syncLoopTask == nil else {
             return
         }
-        let interval = syncIntervalNanoseconds
+        let interval = currentSyncIntervalNanoseconds
+        let loopID = UUID()
+        syncLoopID = loopID
         syncLoopTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard (try? await Task.sleep(nanoseconds: interval)) != nil else {
                     return
                 }
-                guard let self, self.appIsActive, self.isPaired else {
-                    self?.syncLoopTask = nil
+                guard let self, self.syncLoopID == loopID, self.appIsActive, self.isPaired else {
+                    if self?.syncLoopID == loopID {
+                        self?.syncLoopTask = nil
+                        self?.syncLoopID = nil
+                    }
                     return
                 }
                 self.requestSyncCycle(force: false)
@@ -3075,6 +3150,7 @@ public final class SyncEngine {
             isHistoryBlocked = true
             syncLoopTask?.cancel()
             syncLoopTask = nil
+            syncLoopID = nil
             mailboxError = reason
             mailboxErrorMessage = Self.displayMessage(for: reason)
             mailboxRequiresRepair = true
@@ -4079,6 +4155,7 @@ public final class SyncEngine {
         backgroundFlushTask?.cancel()
         reconcileTask = nil
         syncLoopTask = nil
+        syncLoopID = nil
         syncCycleTask = nil
         syncCycleID = nil
         backgroundFlushTask = nil
@@ -4174,6 +4251,7 @@ public final class SyncEngine {
         syncLoopTask?.cancel()
         syncCycleTask?.cancel()
         syncLoopTask = nil
+        syncLoopID = nil
         syncCycleTask = nil
         syncCycleID = nil
         syncCycleRequested = false
