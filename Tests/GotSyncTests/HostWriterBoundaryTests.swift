@@ -546,6 +546,41 @@ extension HostEngineTests {
         _ = try await reading.value
         try await wait("quiescent again") { a.hostView?.isQuiescent == true }
     }
+
+    func testReadOnlyJournalCallsDoNotPublishHostViewChanges() async throws {
+        let (a, _) = try await completedPair()
+        try await wait("quiescent") { a.hostView?.isQuiescent == true }
+        // Pause the background poll loop so only our direct journal calls can publish.
+        a.applicationDidEnterBackground()
+        try await wait("settled") { a.hostView?.journalSettled == true }
+
+        let journal = try store(a)
+        let startRevision = try XCTUnwrap(a.hostView).revision
+        var revisions: [UInt64] = []
+        let subscription = Task { @MainActor in
+            for await revision in a.hostViewChanges() {
+                revisions.append(revision)
+            }
+        }
+        try await until { !revisions.isEmpty }
+        let afterInitial = revisions.count
+
+        _ = try await journal.incoming(after: nil, limit: 64)
+        _ = try await journal.coveredThrough(after: nil)
+        _ = try await journal.lineage()
+        try await Task.sleep(for: .milliseconds(50))
+
+        XCTAssertEqual(a.hostView?.revision, startRevision, "read-only journal calls bumped the host view revision")
+        XCTAssertEqual(revisions.count, afterInitial, "read-only journal calls published hostViewChanges")
+
+        // A mutating call must still publish immediately.
+        let next = captured["a", default: 0] + 1
+        captured["a"] = next
+        _ = try await journal.submit([HostMutation(id: HostMutationID(UUID()), payload: Data("mut".utf8))], capturedThrough: next)
+        try await until { revisions.count > afterInitial }
+        XCTAssertGreaterThan(try XCTUnwrap(a.hostView).revision, startRevision)
+        subscription.cancel()
+    }
 }
 
 private func XCTUnwrapAsync<T>(_ value: T?, file: StaticString = #filePath, line: UInt = #line) async throws -> T {
