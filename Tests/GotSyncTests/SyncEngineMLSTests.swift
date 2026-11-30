@@ -3814,8 +3814,19 @@ extension SyncEngineMLSTests {
             "resigned engine kept polling at the active 50 ms cadence"
         )
 
-        // A remote mutation arrives while host is resigned; reactivating restores the active
-        // interval and pulls it immediately without waiting 60 s.
+        // A short inactive interval must still poll and deliver remote edits while resigned.
+        host.applicationDidResignActive(syncInterval: .milliseconds(100))
+        XCTAssertEqual(host.syncInterval, .milliseconds(100))
+        XCTAssertTrue(joiner.addTask(title: "Arrived while resigned on slow poll"))
+        try await wait("joiner uploaded slow-poll task") { joiner.pendingMailboxOperationCount == 0 }
+        try await wait("host received task while still resigned") {
+            host.tasks.contains { $0.title?.value == "Arrived while resigned on slow poll" }
+        }
+        XCTAssertEqual(host.syncInterval, .milliseconds(100))
+
+        // Switch back to a long inactive interval; reactivating restores the active interval
+        // and pulls a new edit immediately without waiting 60 s.
+        host.applicationDidResignActive(syncInterval: .seconds(60))
         XCTAssertTrue(joiner.addTask(title: "Arrived while resigned"))
         try await wait("joiner uploaded") { joiner.pendingMailboxOperationCount == 0 }
         host.applicationDidBecomeActive()
@@ -3831,7 +3842,22 @@ extension SyncEngineMLSTests {
         XCTAssertEqual(host.syncInterval, .milliseconds(50))
         host.setSyncInterval(.seconds(10_000))
         XCTAssertEqual(host.syncInterval, .seconds(3_600))
+        host.setSyncInterval(.seconds(300))
+        XCTAssertEqual(host.syncInterval, .seconds(300))
+
+        // Resigning with a shorter default never speeds up past the active interval.
+        host.applicationDidResignActive(syncInterval: .seconds(30))
+        XCTAssertEqual(host.syncInterval, .seconds(300))
+
+        // Raising the active interval while inactive updates the effective floor.
+        host.setSyncInterval(.seconds(600))
+        XCTAssertEqual(host.syncInterval, .seconds(600))
+
+        // Lowering the active interval below the inactive interval falls back to the inactive interval.
         host.setSyncInterval(.seconds(5))
+        XCTAssertEqual(host.syncInterval, .seconds(30))
+
+        host.applicationDidBecomeActive()
         XCTAssertEqual(host.syncInterval, .seconds(5))
     }
 }

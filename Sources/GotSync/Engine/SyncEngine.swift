@@ -415,7 +415,10 @@ public final class SyncEngine {
     private var activeSyncIntervalNanoseconds: UInt64
     private var inactiveSyncIntervalNanoseconds: UInt64?
     private var currentSyncIntervalNanoseconds: UInt64 {
-        inactiveSyncIntervalNanoseconds ?? activeSyncIntervalNanoseconds
+        if let inactive = inactiveSyncIntervalNanoseconds {
+            return max(activeSyncIntervalNanoseconds, inactive)
+        }
+        return activeSyncIntervalNanoseconds
     }
     private let approvalTimeoutNanoseconds: UInt64
     private let provisionalMemberWindow: TimeInterval
@@ -1922,21 +1925,24 @@ public final class SyncEngine {
     public func setSyncInterval(_ interval: Duration) {
         let clamped = Self.clampedIntervalNanoseconds(interval)
         guard clamped != activeSyncIntervalNanoseconds else { return }
+        let previous = currentSyncIntervalNanoseconds
         activeSyncIntervalNanoseconds = clamped
-        if inactiveSyncIntervalNanoseconds == nil, syncLoopTask != nil {
+        if currentSyncIntervalNanoseconds != previous, syncLoopTask != nil {
             restartSyncLoop(requestImmediately: false)
         }
     }
 
     /// Reduces polling frequency while the app stays resident in the background
     /// (such as a macOS app with a menu bar item or inactive window) without
-    /// taking sync offline. Calling `applicationDidBecomeActive()` restores the
+    /// taking sync offline. The effective interval is never shorter than the
+    /// active interval. Calling `applicationDidBecomeActive()` restores the
     /// active interval and triggers an immediate sync cycle.
     public func applicationDidResignActive(syncInterval: Duration = .seconds(30)) {
         let clamped = Self.clampedIntervalNanoseconds(syncInterval)
         guard inactiveSyncIntervalNanoseconds != clamped else { return }
+        let previous = currentSyncIntervalNanoseconds
         inactiveSyncIntervalNanoseconds = clamped
-        if syncLoopTask != nil {
+        if currentSyncIntervalNanoseconds != previous, syncLoopTask != nil {
             restartSyncLoop(requestImmediately: false)
         }
     }
