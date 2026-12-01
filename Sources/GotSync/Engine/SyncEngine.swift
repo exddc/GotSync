@@ -4454,8 +4454,11 @@ extension SyncEngine {
         guard isHostMode else { return }
         let start = segmentHookForTesting == nil ? nil : ContinuousClock.now
         hostViewRevision += 1
-        if let revision = hostView?.revision {
-            for subscriber in hostViewSubscribers.values { subscriber.yield(revision) }
+        if let view = hostView {
+            if !view.journalSettled, !hostViewSubscribers.isEmpty {
+                hostAdapter?.store?.noteUnsettledObserved()
+            }
+            for subscriber in hostViewSubscribers.values { subscriber.yield(view.revision) }
         }
         publishState()
         if let start { segmentHookForTesting?("publish.hostView", ContinuousClock.now - start) }
@@ -4467,8 +4470,11 @@ extension SyncEngine {
         let id = UUID()
         let (stream, continuation) = AsyncStream<UInt64>.makeStream(bufferingPolicy: .bufferingNewest(1))
         hostViewSubscribers[id] = continuation
-        if let revision = hostView?.revision {
-            continuation.yield(revision)
+        if let view = hostView {
+            if !view.journalSettled {
+                hostAdapter?.store?.noteUnsettledObserved()
+            }
+            continuation.yield(view.revision)
         }
         continuation.onTermination = { [weak self] _ in
             Task { @MainActor in self?.hostViewSubscribers.removeValue(forKey: id) }

@@ -40,6 +40,8 @@ public final class HostJournal {
     /// The last ticket issued and the last whose outcome was delivered.
     private(set) var admitted: UInt64 = 0
     private(set) var settled: UInt64 = 0
+    /// Whether a mutating command published an unsettled transition that still needs a settled notification.
+    private var publishedUnsettled = false
     private var closingCutoff: UInt64?
     private var waiters: [UInt64: @Sendable () async -> Void] = [:]
     private var tail: (@Sendable () async -> Void)?
@@ -69,6 +71,13 @@ public final class HostJournal {
     var receivedVector: [Data: UInt64] { snapshot.received }
     /// No accepted command waits for its outcome.
     var isSettled: Bool { settled == admitted }
+    /// Records that a subscriber observed this journal while unsettled so the final
+    /// settlement still publishes once the queue drains, even if only reads were queued.
+    func noteUnsettledObserved() {
+        if !isSettled {
+            publishedUnsettled = true
+        }
+    }
     /// An accepted intake, which may add origins, has no outcome yet.
     var isIntakeOutstanding: Bool { !intakeTickets.isEmpty }
     var isClosed: Bool { fence == .closed }
@@ -159,7 +168,7 @@ public final class HostJournal {
     /// What this store applied in this group, to save with the provenance
     /// and present at a later enrollment.
     public func lineage() async throws -> HostLineage {
-        try await surfacing { HostLineage(try await perform("lineage", .host) { try $0.lineage() }) }
+        try await surfacing { HostLineage(try await perform("lineage", .host, mutating: false) { try $0.lineage() }) }
     }
 
     /// The finalization fence, in reclaiming groups: with the outbox empty at
@@ -198,7 +207,7 @@ public final class HostJournal {
     public func incoming(after position: JournalPosition?, limit: Int) async throws -> [IncomingRecord] {
         let after = position?.rawValue ?? 0
         let records = try await surfacing {
-            try await perform("incoming", .host) { try $0.incoming(after: after, limit: limit) }
+            try await perform("incoming", .host, mutating: false) { try $0.incoming(after: after, limit: limit) }
         }
         return records.compactMap(IncomingRecord.init)
     }
@@ -208,7 +217,7 @@ public final class HostJournal {
     public func coveredThrough(after position: JournalPosition?) async throws -> JournalPosition? {
         let after = position?.rawValue ?? 0
         let covered = try await surfacing {
-            try await perform("coveredThrough", .host) { try $0.coveredThrough(after: after) }
+            try await perform("coveredThrough", .host, mutating: false) { try $0.coveredThrough(after: after) }
         }
         return covered.flatMap(JournalPosition.init(rawValue:))
     }
@@ -278,7 +287,7 @@ public final class HostJournal {
     // MARK: - Retention floor
 
     func retentionDecline(_ anchors: [HostSnapshotAnchor]) async throws -> HostRetentionDeclineReason? {
-        try await perform("retentionDecline", .engine) { try $0.retentionDecline(anchors) }
+        try await perform("retentionDecline", .engine, mutating: false) { try $0.retentionDecline(anchors) }
     }
 
     @discardableResult
@@ -332,15 +341,15 @@ public final class HostJournal {
     }
 
     func verifySnapshotAnchors() async throws -> Bool {
-        try await perform("verifySnapshotAnchors", .engine) { try $0.verifySnapshotAnchors() }
+        try await perform("verifySnapshotAnchors", .engine, mutating: false) { try $0.verifySnapshotAnchors() }
     }
 
     func snapshotExportCut() async throws -> HostSnapshotExportCut {
-        try await perform("snapshotExportCut", .engine) { try $0.snapshotExportCut() }
+        try await perform("snapshotExportCut", .engine, mutating: false) { try $0.snapshotExportCut() }
     }
 
     func snapshotInstallPosition(id: Data) async throws -> UInt64? {
-        try await perform("snapshotInstallPosition", .engine) { try $0.snapshotInstallPosition(id: id) }
+        try await perform("snapshotInstallPosition", .engine, mutating: false) { try $0.snapshotInstallPosition(id: id) }
     }
 
     @discardableResult
@@ -358,7 +367,7 @@ public final class HostJournal {
 
     /// Runs a read on the writer in ticket order.
     func read<T: Sendable>(_ name: String, _ body: @escaping @Sendable (HostJournalStore) throws -> T) async throws -> T {
-        try await perform(name, .engine, body)
+        try await perform(name, .engine, mutating: false, body)
     }
 
     // MARK: - Handoff
@@ -369,7 +378,7 @@ public final class HostJournal {
     }
 
     func holdsInbox(_ messages: [HostJournalHeldMessage]) async throws -> Bool {
-        try await perform("holdsInbox", .handoff) { try $0.holdsInbox(messages) }
+        try await perform("holdsInbox", .handoff, mutating: false) { try $0.holdsInbox(messages) }
     }
 
     // MARK: - Fences
@@ -420,7 +429,7 @@ public final class HostJournal {
 
     // MARK: - Ordering
 
-    private func admit(_ admission: Admission) throws -> UInt64 {
+    private func admit(_ admission: Admission, mutating: Bool) throws -> UInt64 {
         switch admission {
         case .host:
             guard fence == .open else { throw view.isRetired ? JournalStoreError.retired : JournalStoreError.fenced }
@@ -434,21 +443,21 @@ public final class HostJournal {
         if admission != .internal, Task.isCancelled {
             throw CancellationError()
         }
-        let wasSettled = isSettled
         admitted += 1
-        if wasSettled {
+        if mutating, !publishedUnsettled {
+            publishedUnsettled = true
             changed?()
         }
         return admitted
     }
 
     private func perform<T: Sendable>(
-        _ name: String, _ admission: Admission, intake: Bool = false,
+        _ name: String, _ admission: Admission, intake: Bool = false, mutating: Bool = true,
         _ body: @escaping @Sendable (HostJournalStore) throws -> T
     ) async throws -> T {
         let start = segmentHookForTesting == nil ? nil : ContinuousClock.now
         let hook = faultHookForTesting
-        let task = try enqueue(name, admission, intake: intake) { await $0.execute(hook: hook, body) }
+        let task = try enqueue(name, admission, intake: intake, mutating: mutating) { await $0.execute(hook: hook, body) }
         if let start {
             segmentHookForTesting?("\(name).admit", ContinuousClock.now - start)
         }
@@ -460,10 +469,10 @@ public final class HostJournal {
     /// awaits the returned task.
     @discardableResult
     private func enqueue<T: Sendable>(
-        _ name: String, _ admission: Admission, intake: Bool = false,
+        _ name: String, _ admission: Admission, intake: Bool = false, mutating: Bool = true,
         _ operation: @escaping @Sendable (HostJournalWriter) async -> HostJournalOutcome<T>
     ) throws -> Task<Result<T, any Error>, Never> {
-        let ticket = try admit(admission)
+        let ticket = try admit(admission, mutating: mutating)
         if intake {
             intakeTickets.insert(ticket)
         }
@@ -500,7 +509,11 @@ public final class HostJournal {
         if adopted {
             adoptionHookForTesting?(name)
         }
-        if adopted || isSettled {
+        let becameSettled = isSettled && publishedUnsettled
+        if becameSettled {
+            publishedUnsettled = false
+        }
+        if adopted || becameSettled {
             changed?()
         }
     }
