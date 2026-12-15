@@ -10,9 +10,9 @@
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/github/license/exddc/GotSync"></a>
 </p>
 
-GotSync is a local-first Swift sync engine that links your Apple devices into one encrypted group: eight with the default profile, up to ten with a custom one. Devices pair with a link or a 17-word phrase, and every change travels end to end encrypted through a relay you run. No accounts, no server-side plaintext, and no iCloud.
+GotSync is a local-first Swift sync engine that links your Apple devices into one encrypted group: eight with the default profile, up to ten with a custom one. Devices pair with a link or a 17-word phrase, and every change travels end to end encrypted through a relay you run. No accounts and no iCloud, and the relay never sees your application data in plaintext.
 
-- **MLS groups.** Devices form one MLS group (RFC 9420, through OpenMLS). The relay stores and forwards only ciphertext.
+- **MLS groups.** Devices form one MLS group (RFC 9420, through OpenMLS). The relay stores encrypted MLS messages plus the KeyPackages, cursors, hashes, and timestamps it needs to deliver and expire them.
 - **Verified pairing.** Both devices show a safety code derived from their fingerprints and the group ID, and the inviter approves it before anything links.
 - **Local first.** Edits save on the device before upload, stay editable offline, and catch up from the relay's ordered log on the next sync.
 - **Device management.** Any linked device can invite another or remove a lost one. A removed device keeps its data but reads no later changes.
@@ -31,17 +31,19 @@ In Xcode, choose **File > Add Package Dependencies**, enter `https://github.com/
 .package(url: "https://github.com/exddc/GotSync.git", from: "0.1.2")
 ```
 
-GotSync speaks only protocol version 2, which cannot pair with links made by version 1. Deploy the relay before the clients; [compatibility](docs/COMPATIBILITY.md) covers the cutover.
+GotSync speaks only protocol version 2. Upgrading from version 1 clears existing links and keeps local tasks, so every device must pair again. Deploy the relay before the clients; [compatibility](docs/COMPATIBILITY.md#breaking-cutover-from-version-1) covers the cutover.
 
 ## Run a Relay
 
-The engine needs a relay. Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then start one on your Mac:
+The engine needs a relay. Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.11 or later, then clone this repository and start one on your Mac from its root:
 
 ```sh
+git clone https://github.com/exddc/GotSync.git
+cd GotSync
 scripts/uv.sh gotsync-server
 ```
 
-`scripts/uv.sh` installs the locked Python dependencies into a cache outside the repository. The [server README](server/README.md) covers Docker, ports, persistence, TLS, and [deploying a public relay](server/README.md#deploy-a-public-relay). This repository does not provide a hosted relay.
+The relay listens on loopback: pairing on `ws://127.0.0.1:8765/v2/pairing` and delivery on `http://127.0.0.1:8767/v2/mls`. The iOS Simulator reaches it at `127.0.0.1`; a physical device needs a deployed TLS endpoint. `scripts/uv.sh` installs the locked Python dependencies into a cache outside the repository. The [server README](server/README.md) covers Docker, ports, persistence, TLS, and [deploying a public relay](server/README.md#deploy-a-public-relay). This repository does not provide a hosted relay.
 
 ## Usage
 
@@ -66,7 +68,17 @@ func makeEngine(storageDirectory: URL) throws -> SyncEngine {
 }
 ```
 
-`mailboxURL` is the MLS delivery endpoint, and its path must be exactly `/v2/mls`. The path of `relayURL` must be exactly `/v2/pairing`, and the engine opens that WebSocket only while pairing. For a ten-member group, pass a `groupProfile` as [the API docs](docs/API.md#group-profiles-and-member-limits) show. Production policy requires secure endpoints in every build; local development must pass `endpointPolicy: .localDevelopment`.
+`mailboxURL` is the MLS delivery endpoint, and its path must be exactly `/v2/mls`. The path of `relayURL` must be exactly `/v2/pairing`, and the engine opens that WebSocket only while pairing. For a ten-member group, pass a `groupProfile` as [the API docs](docs/API.md#group-profiles-and-member-limits) show. Production policy requires `wss://` and `https://` endpoints in every build. To use the local relay from the previous section, pass its endpoints and opt in to plaintext on loopback:
+
+```swift
+let configuration = try SyncConfiguration(
+    relayURL: URL(string: "ws://127.0.0.1:8765/v2/pairing")!,
+    mailboxURL: URL(string: "http://127.0.0.1:8767/v2/mls")!,
+    storageDirectory: storageDirectory,
+    invitationURLScheme: "example-app-sync",
+    endpointPolicy: .localDevelopment
+)
+```
 
 To link two devices:
 
