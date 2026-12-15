@@ -8,6 +8,22 @@
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) for the Python
   relay
 
+## Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `Sources/GotSync` | Swift library, pairing, recovery, replication, and transport |
+| `Sources/GotSyncMLS` | Swift wrapper around OpenMLS that the engine uses |
+| `Sources/GotSyncMLSBindings` | Generated UniFFI bindings, committed |
+| `Tests/` | Library tests and real-server integration coverage |
+| `mls/` | Rust crate wrapping OpenMLS, exported through UniFFI |
+| `server/` | Python relay and local Docker setup |
+| `scripts/` | Development, build, and test scripts |
+| `Examples/AccountlessSync` | SwiftUI iPhone demo with a local package dependency |
+| `docs/` | Protocol, compatibility, threat model, security findings, and design notes |
+
+## Build cache
+
 Scripts keep build output in a per-checkout cache under `~/.cache/gotsync`.
 Set `GOTSYNC_CACHE_DIR` to move it.
 
@@ -42,6 +58,8 @@ who do not change `mls/` can skip the Rust build.
 | `scripts/test-mls-ios.sh` | iOS device build and MLS tests on a temporary simulator |
 | `scripts/check-release-transport.sh` | Demo app Debug and Release builds and their transport rules |
 | `scripts/test-deploy.sh` | Example deployment in `server/deploy/traefik` behind Traefik, in Docker |
+
+`scripts/test-integration.sh` starts the actual Python relay with a temporary SQLite database, checks readiness, runs Swift tests, and stops the server on exit. Its integration test pairs three engines over MLS and verifies delivery while active, offline catch-up after restart, multi-device convergence, and that a removed device stops receiving while the others keep converging. Swift build files stay in the external checkout cache.
 
 When `Artifacts/` holds a local build and `mls/` changed since, the test
 scripts rebuild it with the same slices first. Without a local build they use
