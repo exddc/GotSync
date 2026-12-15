@@ -28,11 +28,12 @@ jobs:
             echo code=true >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          code="$(git diff --name-only "$BASE_SHA...$HEAD_SHA" | grep -Ev '(^docs/.*|\.md)$' | head -n 1)"
-          echo "code=$([ -n "$code" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          files="$(git diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA")"
+          if printf '%s\n' "$files" | grep -Evq '(^docs/.*|\.md)$'; then code=true; else code=false; fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
   apple:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: macos-15
     timeout-minutes: 45
     env:
@@ -90,7 +91,7 @@ jobs:
           path: ${{ runner.temp }}/mls-package/
   relay:
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
