@@ -9,7 +9,31 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+      - id: filter
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            echo code=true >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files="$(git diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA")"
+          if printf '%s\n' "$files" | grep -Evq '(^docs/.*|\.md)$'; then code=true; else code=false; fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
   apple:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: macos-15
     timeout-minutes: 45
     env:
@@ -34,8 +58,6 @@ jobs:
         run: |
           git diff --exit-code -- Sources/GotSyncMLSBindings
           python3 scripts/package-mls.py --check-pin
-      - name: Test relay
-        run: scripts/uv.sh pytest server/tests -q
       - name: Test clients against the real relay
         run: scripts/test-integration.sh
       - name: Compile for iOS and test MLS on simulator
@@ -67,6 +89,16 @@ jobs:
         with:
           name: gotsync-mlsFFI-apple
           path: ${{ runner.temp }}/mls-package/
+  relay:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6.8.0
+      - name: Test relay
+        run: scripts/uv.sh pytest server/tests -q
   deploy:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
