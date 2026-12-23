@@ -1,6 +1,7 @@
 # Push and background receive
 
-Status: design. Nothing in this document is implemented yet.
+Status: phase 1 is implemented except the relay metric. Phase 2 is a design.
+"Problem" and "Current behaviour" describe the state before phase 1.
 
 ## Problem
 
@@ -169,6 +170,12 @@ can already read the MLS state key and the replica.
 5. The persistence order stays: the replica is written before the MLS inbox is
    acknowledged. A run cancelled by expiration replays idempotently on the
    next run, as after a crash.
+6. A host that iOS launched into the background calls
+   `applicationDidEnterBackground()` right after it creates the engine, which
+   otherwise starts as active: it would poll, and an expired run would not
+   cancel its cycle.
+7. In host mode the receive first waits until a launch that is still opening
+   has bound its journal, because a refresh often launches the process.
 
 ### Scheduling API
 
@@ -185,9 +192,11 @@ func scheduleRefresh()
 
 The engine registers its receive handler at launch, next to the existing flush
 handler. The engine is the only caller of `scheduleRefresh()`. It calls it
-from `applicationDidEnterBackground()` and at the end of each background
-receive, under the guards in step 2. When a guard fails, it submits nothing,
-and iOS drops any earlier request after running it once.
+from `applicationDidEnterBackground()` and at the start of each background
+receive, so a run that expires or crashes does not lose the next one. The
+guards in step 2 apply, except the one for pairing: an invitation that is open
+when the application is suspended must not end the chain. When a guard fails, it submits nothing, and iOS drops any
+earlier request after running it once.
 
 ### Demo
 
@@ -198,13 +207,13 @@ and iOS drops any earlier request after running it once.
    `earliestBeginDate` 15 minutes ahead.
 3. The task handler awaits the engine handler and calls
    `setTaskCompleted(success:)` with `false` for `failed` and `true`
-   otherwise. The expiration handler calls `SyncEngine.stopBackgroundWork()`,
-   which cancels the running sync cycle, and completes the task with
-   `false`.
+   otherwise. The expiration handler cancels the task that awaits the engine
+   handler. That cancels the running sync cycle unless the application became
+   active meanwhile, and the handler then returns `failed`.
 
 ### Relay
 
-Add one aggregate metric for acknowledgement lag: the time from an append
+Not implemented yet. Add one aggregate metric for acknowledgement lag: the time from an append
 until the last current member acknowledges it.
 
 1. Add a nullable `appended_at` column to `mls_entries` through
@@ -227,8 +236,8 @@ Phase 1 changes no wire format. It adds the `appended_at` column, which
 gives the relay operator append times it can already infer from request
 timing. These documents must change when phase 1 ships:
 
-- README, "Delivery and security limits": "While the application is active,
-  the engine polls that log every two seconds."
+- LIMITS.md, "Delivery": "While the application is active, the engine polls
+  that log every two seconds."
 - PROTOCOL.md, "Replication": "The engine polls the log every two seconds
   while active."
 - THREAT-MODEL.md, "Delivery and loss": "The engine receives while its

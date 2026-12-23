@@ -12,7 +12,7 @@ archives are implementation details rather than a supported consumer API.
 | `SyncState`, `SyncPhase`, `MailboxSyncState` | Immutable snapshots and connection state |
 | `LinkedDevice` | A group member as listed in `SyncState.linkedDevices` and passed to `removeDevice(_:)` |
 | `SecretStore`, `KeychainStore`, `SecretAccessibility` | Consumer-owned secret persistence and Apple's Keychain implementation |
-| `BackgroundMailboxScheduling` | Optional OS scheduling supplied by the consuming application |
+| `BackgroundMailboxScheduling`, `BackgroundReceiveResult` | Optional OS scheduling supplied by the consuming application, and what a background receive found |
 | `ReplicatedTask` | Visible tasks |
 | `Invitation`, `DeviceRole`, `MnemonicError` | Pairing material, the role of this device in a pairing attempt, and invitation parsing errors |
 | `SyncError` and transport/configuration errors | Typed failures; UI maps them to its own presentation |
@@ -116,6 +116,16 @@ or `.relinkRequired`. The value is `nil` otherwise and is cleared when a new
 pairing attempt starts or the device unlinks. It is not persisted, so show it
 while the engine that detected it is running.
 
+`SyncEngine.isStorageLocked` and `SyncState.isStorageLocked` are `true` when
+the engine was created while the device was locked and its identity or storage
+could not be opened. That happens before the first unlock after a restart, and
+on a locked device whose install device ID an earlier version stored. The
+engine reports `phase` `.offline`, `isPaired` `false`, and a placeholder
+`localDeviceID` until then; do not treat that as an unlinked device. It opens
+the storage itself when the device is unlocked, on
+`applicationDidBecomeActive()`, or during the next background run, and the
+state continues from there. Any other storage failure stays `.failed`.
+
 Removed in version 2:
 
 - The version 1 mailbox client (`MailboxTransport`, `HTTPMailboxTransport`,
@@ -216,10 +226,11 @@ and fingerprint at once, so the same install can be invited again.
 tasks created after the erase converge with the tasks other devices kept.
 
 `SecretStore` gains `write(_:account:accessibility:)`. Its default
-implementation calls `write(_:account:)`. `KeychainStore` stores the MLS state
-key with `.afterFirstUnlockThisDeviceOnly` so background sync can open the MLS
-state while the device is locked. Every other secret keeps
-`.whenUnlockedThisDeviceOnly`. The task replica and the checkpoint use
+implementation calls `write(_:account:)`. The engine stores the MLS state key
+and the install device ID with `.afterFirstUnlockThisDeviceOnly`, so a
+background launch can open sync while the device is locked. It rewrites an ID
+that an earlier version stored with `.whenUnlockedThisDeviceOnly` the next time
+it can read it. The task replica and the checkpoint use
 `completeUntilFirstUserAuthentication` file protection and are excluded from
 backups, so a locked device can persist received tasks.
 
@@ -244,6 +255,23 @@ background task. Forward suspension through `applicationDidEnterBackground()`,
 await `waitForBackgroundWork()` during granted time, and call
 `stopBackgroundWork()` on expiration. The library's default scheduler does
 nothing; it never promises background execution time.
+
+`BackgroundMailboxScheduling` covers two system tasks. `register(handler:)`,
+`scheduleFlushIfNeeded(pendingOperationCount:)`, and `cancelFlush()` upload
+pending edits. `registerRefresh(handler:)` and `scheduleRefresh()` receive what
+other members sent; back them with a `BGAppRefreshTask`. The engine registers
+its receive handler when it is created and calls `scheduleRefresh()` when the
+application enters the background and at the start of each receive, but only
+while linked to at least one other member. The handler is
+`performBackgroundReceive()`, which returns `.newData`, `.noData`, or `.failed`.
+Cancel the task that awaits it when the system task expires. An interrupted
+receive loses nothing: entries it did not acknowledge are processed again. A
+host-journal application must still apply what was delivered to its journal
+before it completes the system task. When the system launched the application
+into the background, call `applicationDidEnterBackground()` right after you
+create the engine, because a new engine starts as active. Create the engine
+before the application finishes launching, not in a view: iOS accepts no
+background task registration later, and a background launch may show no scene.
 
 Secret-store operations are synchronous and must be thread-safe. Failures
 prevent the engine from treating an ephemeral identity as durable. A production

@@ -1,14 +1,25 @@
 import CryptoKit
 import Foundation
 import GotSyncMLS
+import Security
 @_spi(HostJournalPreview) @testable import GotSync
 
 final class MemorySecretStore: SecretStore, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: Data] = [:]
     private var accessibilities: [String: SecretAccessibility] = [:]
+    private var isLocked = false
     init(service: String = UUID().uuidString) {}
-    func read(account: String) throws -> Data? { lock.withLock { values[account] } }
+    /// While locked, items readable only while unlocked fail as in the Keychain.
+    func setLocked(_ locked: Bool) { lock.withLock { isLocked = locked } }
+    func read(account: String) throws -> Data? {
+        try lock.withLock {
+            if isLocked, accessibilities[account] == .whenUnlockedThisDeviceOnly {
+                throw KeychainError.unexpectedStatus(errSecInteractionNotAllowed)
+            }
+            return values[account]
+        }
+    }
     func write(_ data: Data, account: String) throws {
         try write(data, account: account, accessibility: .whenUnlockedThisDeviceOnly)
     }
@@ -68,6 +79,10 @@ final class RecordingBackgroundMailboxScheduler: BackgroundMailboxScheduling {
     func register(handler: @escaping @MainActor () async -> Void) { self.handler = handler; isRegistered = true }
     func scheduleFlushIfNeeded(pendingOperationCount: Int) { scheduleCalls.append(pendingOperationCount); if pendingOperationCount <= 0 { cancelCount += 1 } }
     func cancelFlush() { cancelCount += 1 }
+    private(set) var refreshScheduleCount = 0
+    private(set) var refresh: (@MainActor () async -> BackgroundReceiveResult)?
+    func registerRefresh(handler: @escaping @MainActor () async -> BackgroundReceiveResult) { refresh = handler }
+    func scheduleRefresh() { refreshScheduleCount += 1 }
     func fireHandlerForTesting() async { await handler?() }
 }
 

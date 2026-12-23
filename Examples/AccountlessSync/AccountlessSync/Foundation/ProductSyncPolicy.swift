@@ -3,8 +3,8 @@ import Foundation
 
 /// Product-level sync contract for this demo.
 ///
-/// **Receive (open-to-sync):** linked iPhones see edits while Accountless Sync is open,
-/// or the next time they open. There is no push path yet.
+/// **Receive:** linked iPhones see edits while Accountless Sync is open, when iOS
+/// grants a background refresh, or the next time they open. There is no push path yet.
 ///
 /// **Send (background-capable):** this iPhone uploads pending edits to the
 /// relay as MLS messages while Accountless Sync is open and while iOS grants background time.
@@ -42,8 +42,12 @@ enum ProductSyncPolicy {
     static let backgroundMailboxTaskIdentifier =
         "org.gotsync.example.accountless.mailbox-flush"
 
+    /// BGTaskScheduler identifier for receiving while suspended.
+    static let backgroundRefreshTaskIdentifier =
+        "org.gotsync.example.accountless.refresh"
+
     static let deliverySummary =
-        "Edits save on this phone first and upload in the background when iOS allows it. Other linked phones see them while Accountless Sync is open, or the next time they open it."
+        "Edits save on this phone first and upload in the background when iOS allows it. Other linked phones see them while Accountless Sync is open or the next time they open it, and sometimes earlier in the background when iOS allows it."
 
     static let senderBackgroundSummary =
         "This phone uploads pending edits in the background when iOS allows it. If upload is interrupted, it retries the next time you open Accountless Sync."

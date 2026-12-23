@@ -107,11 +107,13 @@ struct InstallIdentity: Equatable, Sendable {
 
     static func loadOrCreate(store: any SecretStore) throws -> InstallIdentity {
         if let existing = try store.read(account: account), existing.count == 16 {
+            // Earlier versions stored the item readable only while unlocked.
+            try? store.write(existing, account: account, accessibility: .afterFirstUnlockThisDeviceOnly)
             return InstallIdentity(deviceID: existing)
         }
 
         let generated = try Data.secureRandom(count: 16)
-        try store.write(generated, account: account)
+        try store.write(generated, account: account, accessibility: .afterFirstUnlockThisDeviceOnly)
         return InstallIdentity(deviceID: generated)
     }
 }

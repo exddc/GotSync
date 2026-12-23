@@ -244,7 +244,8 @@ admission it writes the group ID and inviter fingerprint to
 An application message that fails MLS validation is skipped. A commit that
 fails validation stops the cursor, and the engine reports
 `SyncError.syncHistoryBlocked` rather than skipping it. The engine polls the
-log every two seconds while active. No WebSocket carries task changes.
+log every two seconds while active, and on iOS also fetches it during the
+background refreshes the system grants. No WebSocket carries task changes.
 
 ### Membership changes
 

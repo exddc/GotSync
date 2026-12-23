@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Sync files use the same class as the MLS state key: readable after first
 /// unlock, so background receive can persist while the device is locked, and
@@ -31,5 +32,20 @@ enum ProtectedStorage {
         excluded.isExcludedFromBackup = true
         var target = url
         try target.setResourceValues(excluded)
+    }
+
+    /// Whether `error` means that the device is locked, so the same access can
+    /// succeed later. Data protection refuses a file with `EPERM`, which macOS
+    /// also uses for permanent sandbox refusals.
+    static func isLocked(_ error: any Error) -> Bool {
+        if case KeychainError.unexpectedStatus(errSecInteractionNotAllowed) = error { return true }
+        #if os(iOS)
+        var current: NSError? = error as NSError
+        while let candidate = current {
+            if candidate.domain == NSPOSIXErrorDomain, candidate.code == Int(EPERM) { return true }
+            current = candidate.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        #endif
+        return false
     }
 }

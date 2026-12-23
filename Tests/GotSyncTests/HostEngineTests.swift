@@ -16,6 +16,7 @@ final class HostEngineTests: XCTestCase {
     var engines: [SyncEngine] = []
     var provenances: [String: HostProvenance] = [:]
     var captured: [String: UInt64] = [:]
+    var schedulers: [String: RecordingBackgroundMailboxScheduler] = [:]
     let profile = try! SyncGroupProfile(
         application: "org.gotsync.host", schema: .hostJournal(payload: "example.records", version: 1), memberLimit: 10
     )
@@ -50,7 +51,7 @@ final class HostEngineTests: XCTestCase {
                 groupProfile: profile
             ),
             secretStore: store,
-            backgroundMailboxScheduler: nil,
+            backgroundMailboxScheduler: schedulers[name],
             pairingRetryDelayNanoseconds: 20_000_000,
             mlsTransport: relay,
             rendezvous: rendezvous,
