@@ -25,6 +25,7 @@ public struct SyncState: Sendable {
     public let activePairingRole: DeviceRole?
     public let showsSavingNotice: Bool
     public let linkEndedReason: SyncError?
+    public let isStorageLocked: Bool
     public let linkedMemberCount: Int
     /// How many devices the configured group profile admits.
     public let memberLimit: Int

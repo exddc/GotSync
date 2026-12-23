@@ -9,6 +9,8 @@ final class SystemBackgroundMailboxScheduler: BackgroundMailboxScheduling {
 
     private var handler: (@MainActor () async -> Void)?
     private var isRegistered = false
+    private var refresh: (@MainActor () async -> BackgroundReceiveResult)?
+    private var isRefreshRegistered = false
 
     func register(handler: @escaping @MainActor () async -> Void) {
         self.handler = handler
@@ -59,5 +61,34 @@ final class SystemBackgroundMailboxScheduler: BackgroundMailboxScheduling {
         BGTaskScheduler.shared.cancel(
             taskRequestWithIdentifier: ProductSyncPolicy.backgroundMailboxTaskIdentifier
         )
+    }
+
+    func registerRefresh(handler: @escaping @MainActor () async -> BackgroundReceiveResult) {
+        refresh = handler
+        guard !isRefreshRegistered else {
+            return
+        }
+        isRefreshRegistered = true
+        BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: ProductSyncPolicy.backgroundRefreshTaskIdentifier,
+            using: .main
+        ) { task in
+            MainActor.assumeIsolated {
+                let work = Task {
+                    let result = await self.refresh?()
+                    task.setTaskCompleted(success: result != nil && result != .failed)
+                }
+                task.expirationHandler = { work.cancel() }
+            }
+        }
+    }
+
+    func scheduleRefresh() {
+        let request = BGAppRefreshTaskRequest(
+            identifier: ProductSyncPolicy.backgroundRefreshTaskIdentifier
+        )
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        // Best-effort: without a refresh, the next launch receives.
+        try? BGTaskScheduler.shared.submit(request)
     }
 }

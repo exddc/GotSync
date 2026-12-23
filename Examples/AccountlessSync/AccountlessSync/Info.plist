@@ -67,6 +67,7 @@
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>org.gotsync.example.accountless.mailbox-flush</string>
+		<string>org.gotsync.example.accountless.refresh</string>
 	</array>
 	<key>UILaunchScreen</key>
 	<dict/>

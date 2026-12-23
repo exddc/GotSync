@@ -1,6 +1,9 @@
 import CryptoKit
 import Foundation
 import GotSyncMLS
+#if os(iOS)
+import UIKit
+#endif
 
 public enum SyncPhase: Equatable, Sendable {
     case unpaired
@@ -195,6 +198,7 @@ public final class SyncEngine {
             activePairingRole: activePairingRole,
             showsSavingNotice: showsSavingNotice,
             linkEndedReason: linkEndedReason,
+            isStorageLocked: isStorageLocked,
             linkedMemberCount: linkedMemberCount,
             memberLimit: memberLimit,
             linkedDevices: linkedDevices
@@ -278,6 +282,11 @@ public final class SyncEngine {
     /// Why this device stopped being linked without the user unlinking it:
     /// `.removedFromGroup` or `.relinkRequired`. Cleared when pairing starts.
     public private(set) var linkEndedReason: SyncError? = nil { didSet { publishState() } }
+    /// The device was locked when the engine tried to open its identity or
+    /// storage. Until they open, `isPaired` is false and `localDeviceID` is a
+    /// placeholder, whatever the stored link is. The engine opens them itself
+    /// once the device is unlocked or the application becomes active.
+    public private(set) var isStorageLocked = false { didSet { publishState() } }
 
     public let relayURL: URL
     public let mailboxURL: URL
@@ -289,15 +298,16 @@ public final class SyncEngine {
     private let rendezvous: any PairingRendezvous
     private let backgroundMailboxScheduler: any BackgroundMailboxScheduling
     private let invitationURLScheme: String
-    private let deviceID: ReplicaDeviceID
+    private var deviceID: ReplicaDeviceID
     private let persistenceURL: URL
     private let checkpointURL: URL
     private let replyObligationURL: URL
     private let mlsRoot: URL
     private var mlsDirectory: URL
     private let departuresDirectory: URL
-    private let hasDurableIdentity: Bool
-    private var hasDurableStorage: Bool
+    private var hasDurableIdentity = false
+    private var hasDurableStorage = false
+    private var unlockObserver: (any NSObjectProtocol)?
     private let replication: any ReplicationData
     private var taskAdapter: TaskReplicationAdapter? { replication as? TaskReplicationAdapter }
     var hostAdapter: HostJournalAdapter? { replication as? HostJournalAdapter }
@@ -351,6 +361,8 @@ public final class SyncEngine {
     private var hostLifecycleTask: Task<Void, Never>?
     /// Set while `stop` settles work; nothing new may start meanwhile.
     private var isStopping = false
+    /// A receive that started before a `stop` must not start another cycle.
+    private var stopCount: UInt64 = 0
     private(set) var lastHostLifecycleError: Error?
     private(set) var hostRepair: HostRepair? { didSet { publishHostView() } }
     private var hostIntake: HostIntakeSummary = .unknown
@@ -463,6 +475,8 @@ public final class SyncEngine {
     private var departureTask: Task<Void, Never>?
     private var syncCycleID: UUID?
     var inboxReadHookForTesting: (@MainActor () async -> Void)?
+    /// Awaited after a background receive read its first cursor.
+    var receiveCursorHookForTesting: (@MainActor () async -> Void)?
     var memberReadHookForTesting: (@MainActor () async throws -> Void)?
     var drainMemberReadHookForTesting: (@MainActor () async throws -> Void)?
     /// Awaited after a host chunk intake returns, before anything is saved or acknowledged.
@@ -476,6 +490,10 @@ public final class SyncEngine {
     private var syncFailureCount = 0
     private var nextSyncAttemptAt = Date.distantPast
     private var lastCycleSucceeded = false
+    private var succeededCycleCount: UInt64 = 0
+    /// While one waits for a cycle and the application is active, cycles run
+    /// one per task, so foreground polling cannot extend the wait.
+    private var activeReceives = 0
     /// The deferred or reply file exists but cannot be read. Sync stays off
     /// so neither is overwritten; unlinking or erasing discards both.
     private var isHeldSyncStateUnreadable = false
@@ -540,34 +558,59 @@ public final class SyncEngine {
         self.provisionalMemberWindow = provisionalMemberWindow
         persistenceURL = baseDirectory.appendingPathComponent("replica-v1.json")
         checkpointURL = baseDirectory.appendingPathComponent(ReplicationCheckpoint.filename)
-        let deferredOperationsURL = baseDirectory.appendingPathComponent(DeferredOperationStore.filename)
         replyObligationURL = baseDirectory.appendingPathComponent(ReplyObligation.filename)
         mlsRoot = MLSSession.directory(in: baseDirectory)
-        mlsDirectory = Self.currentMLSDirectory(in: mlsRoot)
+        mlsDirectory = Self.freshMLSDirectory(in: mlsRoot)
         departuresDirectory = baseDirectory.appendingPathComponent(Self.departuresDirectoryName, isDirectory: true)
 
-        var bootError: Error?
-        let installData: Data
-        do {
-            installData = try InstallIdentity.loadOrCreate(store: secretStore).deviceID
-            hasDurableIdentity = true
-        } catch {
-            bootError = error
-            installData = ReplicaDeviceID(uuid: UUID()).bytes
-            hasDurableIdentity = false
-        }
-        deviceID = try! ReplicaDeviceID(bytes: installData)
-        Self.initScopeHookForTesting?("identity")
-
-        var notice: SyncError?
+        deviceID = ReplicaDeviceID(uuid: UUID())
         isHostMode = configuration.groupProfile.schema.isHostJournal
         blobDirectory = isHostMode ? baseDirectory.appendingPathComponent(BlobTransferService.directoryName, isDirectory: true) : nil
         snapshotDirectory = isHostMode ? baseDirectory.appendingPathComponent(Self.snapshotDirectoryName, isDirectory: true) : nil
         self.hostJournalLimits = hostJournalLimits
         if isHostMode {
+            let adapter = HostJournalAdapter(directory: baseDirectory, limits: hostJournalLimits)
+            adapter.declaresAncestry = configuration.groupProfile.schema.allowsReclamation
+            replication = adapter
+        } else {
+            replication = TaskReplicationAdapter(
+                replica: try! TaskReplica(deviceID: deviceID, newOrigin: Self.newReplicaOrigin()),
+                deferredOperationsURL: baseDirectory.appendingPathComponent(DeferredOperationStore.filename),
+                deferredOperationLimit: deferredOperationLimit
+            )
+        }
+        openStorage()
+        self.backgroundMailboxScheduler.register { [weak self] in
+            await self?.performBackgroundMailboxFlushWork()
+        }
+        self.backgroundMailboxScheduler.registerRefresh { [weak self] in
+            await self?.performBackgroundReceive() ?? .noData
+        }
+        self.taskAdapter?.deferredOperationsChanged = { [weak self] in self?.publishState() }
+        hostAdapter?.store?.changed = { [weak self] in self?.publishHostView() }
+        Self.initScopeHookForTesting?("end")
+    }
+
+    /// Opens the identity, the replicated data and the link, then starts the
+    /// work they call for. A locked device leaves everything on disk alone and
+    /// sets `isStorageLocked`, so a later call can open them.
+    private func openStorage() {
+        var bootError: Error?
+        do {
+            deviceID = try ReplicaDeviceID(bytes: InstallIdentity.loadOrCreate(store: secretStore).deviceID)
+            hasDurableIdentity = true
+        } catch {
+            bootError = error
+        }
+        Self.initScopeHookForTesting?("identity")
+
+        let baseDirectory = persistenceURL.deletingLastPathComponent()
+        var notice: SyncError?
+        if isHostMode {
             var erasePending = false
             if hasDurableIdentity {
                 do {
+                    mlsDirectory = try Self.currentMLSDirectory(in: mlsRoot)
                     try FileManager.default.createDirectory(
                         at: baseDirectory,
                         withIntermediateDirectories: true,
@@ -580,15 +623,9 @@ public final class SyncEngine {
                     hasDurableStorage = true
                 } catch {
                     bootError = bootError ?? error
-                    hasDurableStorage = false
                 }
-            } else {
-                hasDurableStorage = false
             }
             Self.initScopeHookForTesting?("directories")
-            let adapter = HostJournalAdapter(directory: baseDirectory, limits: hostJournalLimits)
-            adapter.declaresAncestry = configuration.groupProfile.schema.allowsReclamation
-            replication = adapter
             if hasDurableStorage {
                 do {
                     if try LegacyLinkCredentials.exist(in: secretStore) {
@@ -600,19 +637,19 @@ public final class SyncEngine {
                     var checkpointUnreadable = false
                     do {
                         checkpoint = try ReplicationCheckpoint.load(from: checkpointURL)
-                    } catch {
+                    } catch where !ProtectedStorage.isLocked(error) {
                         try Self.preserveUnreadable(checkpointURL)
                         checkpoint = nil
                         checkpointUnreadable = true
                     }
                     do {
                         replyObligation = try ReplyObligation.load(from: replyObligationURL)
-                    } catch {
+                    } catch where !ProtectedStorage.isLocked(error) {
                         isHeldSyncStateUnreadable = true
                     }
                     do {
                         pendingHostLifecycle = try Self.loadHostLifecycleRecord(in: baseDirectory)
-                    } catch {
+                    } catch where !ProtectedStorage.isLocked(error) {
                         hostRepair = .lifecycleUnreadable
                     }
                     if erasePending, pendingHostLifecycle == nil {
@@ -626,10 +663,10 @@ public final class SyncEngine {
                     checkpoint = nil
                 }
             }
-        } else {
-            var replica: TaskReplica
+        } else if let taskAdapter {
             if hasDurableIdentity {
                 do {
+                    mlsDirectory = try Self.currentMLSDirectory(in: mlsRoot)
                     try FileManager.default.createDirectory(
                         at: baseDirectory,
                         withIntermediateDirectories: true,
@@ -639,37 +676,27 @@ public final class SyncEngine {
                     try? FileManager.default.setAttributes(ProtectedStorage.fileAttributes, ofItemAtPath: persistenceURL.path)
                     let markerURL = baseDirectory.appendingPathComponent(Self.eraseMarkerFilename)
                     if FileManager.default.fileExists(atPath: markerURL.path) {
-                        replica = try Self.completeErase(
+                        taskAdapter.replaceReplica(try Self.completeErase(
                             secretStore: secretStore,
                             deviceID: deviceID,
                             persistenceURL: persistenceURL,
                             checkpointURL: checkpointURL,
                             mlsRoot: mlsRoot,
                             markerURL: markerURL
-                        )
+                        ))
                     } else {
-                        replica = try TaskReplica(
+                        taskAdapter.replaceReplica(try TaskReplica(
                             deviceID: deviceID,
                             persistenceURL: persistenceURL,
                             newOrigin: Self.newReplicaOrigin()
-                        )
+                        ))
                     }
                     hasDurableStorage = true
                 } catch {
                     bootError = bootError ?? error
-                    replica = try! TaskReplica(deviceID: deviceID, newOrigin: Self.newReplicaOrigin())
-                    hasDurableStorage = false
+                    taskAdapter.replaceReplica(try! TaskReplica(deviceID: deviceID, newOrigin: Self.newReplicaOrigin()))
                 }
-            } else {
-                replica = try! TaskReplica(deviceID: deviceID, newOrigin: Self.newReplicaOrigin())
-                hasDurableStorage = false
             }
-            let taskAdapter = TaskReplicationAdapter(
-                replica: replica,
-                deferredOperationsURL: deferredOperationsURL,
-                deferredOperationLimit: deferredOperationLimit
-            )
-            replication = taskAdapter
 
             if hasDurableStorage {
                 do {
@@ -680,14 +707,14 @@ public final class SyncEngine {
                     try Self.removeAllPairingArtifacts(in: baseDirectory)
                     do {
                         checkpoint = try ReplicationCheckpoint.load(from: checkpointURL)
-                    } catch {
+                    } catch where !ProtectedStorage.isLocked(error) {
                         try ReplicationCheckpoint.remove(at: checkpointURL)
                         checkpoint = nil
                     }
                     do {
                         try taskAdapter.loadDeferredOperations()
                         replyObligation = try ReplyObligation.load(from: replyObligationURL)
-                    } catch {
+                    } catch where !ProtectedStorage.isLocked(error) {
                         isHeldSyncStateUnreadable = true
                     }
                     do {
@@ -713,6 +740,12 @@ public final class SyncEngine {
             }
         }
 
+        if let bootError, ProtectedStorage.isLocked(bootError) {
+            lockStorage()
+            return
+        }
+        isStorageLocked = false
+        stopObservingUnlock()
         tasks = self.taskAdapter?.tasks ?? []
         isPaired = checkpoint != nil
         refreshPendingMailboxCount()
@@ -739,12 +772,39 @@ public final class SyncEngine {
             continueHostLaunch()
         }
         startDepartures()
-        self.backgroundMailboxScheduler.register { [weak self] in
-            await self?.performBackgroundMailboxFlushWork()
+    }
+
+    /// Forgets what was opened, leaves everything on disk alone and waits for
+    /// the device to be unlocked.
+    private func lockStorage() {
+        hasDurableIdentity = false
+        hasDurableStorage = false
+        checkpoint = nil
+        isPaired = false
+        isStorageLocked = true
+        phase = .offline
+        observeUnlock()
+    }
+
+    private func reopenLockedStorage() {
+        guard isStorageLocked, !isStopping else { return }
+        openStorage()
+    }
+
+    private func observeUnlock() {
+        #if os(iOS)
+        guard unlockObserver == nil else { return }
+        unlockObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.protectedDataDidBecomeAvailableNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reopenLockedStorage() }
         }
-        self.taskAdapter?.deferredOperationsChanged = { [weak self] in self?.publishState() }
-        hostAdapter?.store?.changed = { [weak self] in self?.publishHostView() }
-        Self.initScopeHookForTesting?("end")
+        #endif
+    }
+
+    private func stopObservingUnlock() {
+        if let unlockObserver { NotificationCenter.default.removeObserver(unlockObserver) }
+        unlockObserver = nil
     }
 
     /// Receives the name of each launch step as `init` passes it, for timing
@@ -1951,6 +2011,7 @@ public final class SyncEngine {
         let wasResigned = inactiveSyncIntervalNanoseconds != nil
         inactiveSyncIntervalNanoseconds = nil
         appIsActive = true
+        reopenLockedStorage()
         resumeStoppedHostLaunch()
         backgroundFlushTask?.cancel()
         backgroundFlushTask = nil
@@ -1972,6 +2033,9 @@ public final class SyncEngine {
         syncLoopTask?.cancel()
         syncLoopTask = nil
         syncLoopID = nil
+        if expectsRemoteChanges {
+            backgroundMailboxScheduler.scheduleRefresh()
+        }
         guard isPaired, pairingTask == nil, !isHistoryBlocked, !isHeldSyncStateUnreadable else {
             return
         }
@@ -1982,6 +2046,8 @@ public final class SyncEngine {
 
     /// Invoked by BGProcessingTask and UIBackgroundTask flush loops.
     public func performBackgroundMailboxFlushWork() async {
+        reopenLockedStorage()
+        guard !isStorageLocked else { return }
         guard isPaired, hasDurableStorage, session != nil, hostWorkAllowed else {
             backgroundMailboxScheduler.cancelFlush()
             return
@@ -2011,7 +2077,73 @@ public final class SyncEngine {
         }
     }
 
+    /// Whether another member may have sent something this device can receive
+    /// in the background, now or once its storage is open and pairing ended.
+    private var expectsRemoteChanges: Bool {
+        if isStorageLocked { return true }
+        guard isPaired, linkedMemberCount > 1, hasDurableStorage, !isHistoryBlocked, !isHeldSyncStateUnreadable
+        else { return false }
+        if isHostMode, hostLifecycle == .opening { return hostRepair == nil }
+        return session != nil && hostWorkAllowed
+    }
+
+    /// Receives until the delivery log holds nothing new, also uploading what
+    /// waits. For a background refresh, which may have launched the process:
+    /// it first waits for storage that is still opening. Once the application
+    /// is active, the foreground loop takes over after the current cycle.
+    /// Cancelling the calling task ends the run between or within cycles;
+    /// what was not acknowledged is processed again by the next one.
+    public func performBackgroundReceive() async -> BackgroundReceiveResult {
+        guard !isStopping else { return .failed }
+        reopenLockedStorage()
+        guard expectsRemoteChanges else { return .noData }
+        backgroundMailboxScheduler.scheduleRefresh()
+        let stops = stopCount
+        if isHostMode, hostLifecycle == .opening {
+            resumeStoppedHostLaunch()
+            await hostOpenTask?.value
+        }
+        if isStorageLocked || stops != stopCount { return .failed }
+        guard expectsRemoteChanges, pairingTask == nil, let session else { return .noData }
+        activeReceives += 1
+        defer { activeReceives -= 1 }
+        return await withTaskCancellationHandler {
+            await receive(through: session, stops: stops)
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, !self.appIsActive else { return }
+                self.syncCycleRequested = false
+                self.syncCycleTask?.cancel()
+            }
+        }
+    }
+
+    private func receive(through session: MLSSession, stops: UInt64) async -> BackgroundReceiveResult {
+        do {
+            let start = try await session.cursor()
+            await receiveCursorHookForTesting?()
+            var reached = start
+            while true {
+                try Task.checkCancellation()
+                guard stops == stopCount else { return .failed }
+                let succeeded = succeededCycleCount
+                requestSyncCycle(force: true, allowInactive: true)
+                guard let cycle = syncCycleTask else { return .failed }
+                await cycle.value
+                try Task.checkCancellation()
+                guard succeededCycleCount != succeeded, self.session === session else { return .failed }
+                let cursor = try await session.cursor()
+                if cursor == reached || appIsActive { return cursor == start ? .noData : .newData }
+                reached = cursor
+            }
+        } catch {
+            return .failed
+        }
+    }
+
     public func stop() async {
+        stopCount &+= 1
+        stopObservingUnlock()
         appIsActive = false
         pairingAttemptID = nil
         resolveApproval(.rejected)
@@ -3108,6 +3240,7 @@ public final class SyncEngine {
                 try await performSyncCycle(session: session)
                 guard syncCycleID == cycleID else { break }
                 syncSucceeded()
+                if activeReceives > 0, appIsActive { break }
             } catch {
                 guard !Task.isCancelled, syncCycleID == cycleID, self.session === session else {
                     break
@@ -3130,6 +3263,7 @@ public final class SyncEngine {
         syncFailureCount = 0
         nextSyncAttemptAt = .distantPast
         lastCycleSucceeded = true
+        succeededCycleCount &+= 1
         let blocked: SyncError? = isReplicaCapacityBlocked ? .replicaCapacityReached : nil
         let message = blocked.map { Self.displayMessage(for: $0) }
         if mailboxError != blocked { mailboxError = blocked }
@@ -4116,19 +4250,25 @@ public final class SyncEngine {
         root.appendingPathComponent(UUID().uuidString.lowercased(), isDirectory: true)
     }
 
-    private static func currentMLSDirectory(in root: URL) -> URL {
-        let entries = (try? FileManager.default.contentsOfDirectory(
-            at: root,
-            includingPropertiesForKeys: [.isDirectoryKey, .creationDateKey],
-            options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
-        )) ?? []
-        let generations = entries.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
-        let newest = generations.max {
-            let lhs = (try? $0.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-            let rhs = (try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-            return lhs < rhs
+    /// The newest MLS state, or a fresh directory when there is none. Throws
+    /// when it cannot tell, because a fresh one would replace the link.
+    private static func currentMLSDirectory(in root: URL) throws -> URL {
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .creationDateKey]
+        let entries: [URL]
+        do {
+            entries = try FileManager.default.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: Array(keys),
+                options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants]
+            )
+        } catch CocoaError.fileReadNoSuchFile {
+            return freshMLSDirectory(in: root)
         }
-        return newest ?? freshMLSDirectory(in: root)
+        let generations = try entries.compactMap { entry -> (url: URL, created: Date)? in
+            let values = try entry.resourceValues(forKeys: keys)
+            return values.isDirectory == true ? (entry, values.creationDate ?? .distantPast) : nil
+        }
+        return generations.max { $0.created < $1.created }?.url ?? freshMLSDirectory(in: root)
     }
 
     private func uploadedLocalSequence(in checkpoint: ReplicationCheckpoint) -> UInt64 {
@@ -4957,6 +5097,10 @@ extension SyncEngine {
                 launch.inputs.repair = hostRepair
             }
         case .failed(let error):
+            if current, hostLifecycle == .opening, ProtectedStorage.isLocked(error) {
+                lockHostLaunch()
+                return .dropped
+            }
             if current {
                 failHostLaunch(error)
             }
@@ -4983,6 +5127,9 @@ extension SyncEngine {
         switch listings {
         case .success(let value):
             observed = value
+        case .failure(let error) where ProtectedStorage.isLocked(error):
+            lockHostLaunch()
+            return .dropped
         case .failure(let error):
             failHostLaunch(error)
             return .failed
@@ -4997,6 +5144,15 @@ extension SyncEngine {
         }
         launch.inputs = currentHostLaunchInputs
         return .proceed(proposal.plan)
+    }
+
+    /// Ends a launch that found the device locked, so that opening storage
+    /// again starts a new one.
+    private func lockHostLaunch() {
+        hostLaunch = nil
+        hostOpenTask = nil
+        hostLifecycle = .active
+        lockStorage()
     }
 
     /// A launch that cannot complete stops host work with a repair, so the
@@ -5126,6 +5282,10 @@ extension SyncEngine {
             }
         } catch {
             guard hostLaunchIsCurrent(launch) else { return }
+            if ProtectedStorage.isLocked(error) {
+                lockHostLaunch()
+                return
+            }
             hostRepair = hostRepair ?? .journalUnreadable("\(error)")
         }
         guard hostLaunchIsCurrent(launch) else { return }

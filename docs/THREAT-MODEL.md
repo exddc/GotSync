@@ -14,17 +14,18 @@ directory. The production Keychain implementation disables synchronisation,
 binds every item to this device, and separates consumers by an explicitly
 supplied service name. In-memory test stores provide no production protection.
 
-The MLS state key uses `AfterFirstUnlockThisDeviceOnly`; every other secret
-uses `WhenUnlockedThisDeviceOnly`. This lets a background sync open the MLS
-state while the device is locked, after the first unlock since boot. The MLS
+The MLS state keys and the install device ID use
+`AfterFirstUnlockThisDeviceOnly`. The ID is a random replica identifier, not
+key material. This lets a background sync open the MLS state while the device
+is locked, after the first unlock since boot. The MLS
 database, the replication checkpoint, and the task replica match it: they use
 `completeUntilFirstUserAuthentication` protection and are excluded from
 backups. A background cycle on a locked device can therefore persist received
 tasks and acknowledge them.
 
 The trade-off is that someone with code execution on a locked device, after
-that first unlock, can read the task plaintext, the state key, and the MLS
-state. `complete` protection would keep the tasks unreadable until the next
+that first unlock, can read the task plaintext, the install device ID, the
+state key, and the MLS state. `complete` protection would keep the tasks unreadable until the next
 unlock, but it would also stop locked receive from persisting anything.
 Excluding the files from backups means a backup restored to another device
 contains no tasks or link; the tasks return only by pairing with a device that
@@ -183,8 +184,9 @@ The relay keeps client addresses only in memory for rate limiting.
 
 ## Delivery and loss
 
-The engine receives while its application is active. Background send is best
-effort; iOS suspension and force-quit can prevent delivery until the next launch.
+The engine receives while its application is active and, on iOS, during
+background refreshes. Background receive and send are best effort; iOS
+suspension and force-quit can prevent delivery until the next launch.
 An edit that never reaches another replica or the delivery log can be lost with
 its source device. The relay prunes log entries once every current member has
 acknowledged them, and deletes them after 90 days in any case. A device offline

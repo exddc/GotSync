@@ -35,11 +35,24 @@ enum SyncTiming {
     static let linkCompleteCelebrationDuration: TimeInterval = 2.4
 }
 
+public enum BackgroundReceiveResult: Equatable, Sendable {
+    /// The delivery log held entries this device had not processed.
+    case newData
+    case noData
+    /// A cycle failed, the device is locked, or the run was cancelled.
+    case failed
+}
+
 @MainActor
 public protocol BackgroundMailboxScheduling: AnyObject {
     func register(handler: @escaping @MainActor () async -> Void)
     func scheduleFlushIfNeeded(pendingOperationCount: Int)
     func cancelFlush()
+    func registerRefresh(handler: @escaping @MainActor () async -> BackgroundReceiveResult)
+    /// Asks the system for one later run of the refresh handler, replacing a
+    /// request that is still waiting. The engine calls it when the application
+    /// enters the background and at the start of each receive.
+    func scheduleRefresh()
 }
 
 @MainActor
@@ -47,4 +60,6 @@ final class NoopBackgroundMailboxScheduler: BackgroundMailboxScheduling {
     func register(handler: @escaping @MainActor () async -> Void) {}
     func scheduleFlushIfNeeded(pendingOperationCount: Int) {}
     func cancelFlush() {}
+    func registerRefresh(handler: @escaping @MainActor () async -> BackgroundReceiveResult) {}
+    func scheduleRefresh() {}
 }
