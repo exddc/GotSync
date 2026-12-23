@@ -269,7 +269,9 @@ receive loses nothing: entries it did not acknowledge are processed again. A
 host-journal application must still apply what was delivered to its journal
 before it completes the system task. When the system launched the application
 into the background, call `applicationDidEnterBackground()` right after you
-create the engine, because a new engine starts as active.
+create the engine, because a new engine starts as active. Create the engine
+before the application finishes launching, not in a view: iOS accepts no
+background task registration later, and a background launch may show no scene.
 
 Secret-store operations are synchronous and must be thread-safe. Failures
 prevent the engine from treating an ephemeral identity as durable. A production

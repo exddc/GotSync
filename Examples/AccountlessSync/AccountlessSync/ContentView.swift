@@ -3,80 +3,36 @@ import SwiftUI
 
 @MainActor
 struct ContentView: View {
-    @State private var configuration: SyncEndpointConfiguration?
-    @State private var configurationError: String?
-    @State private var sessionID = UUID()
-
-    init(bundle: Bundle = .main) {
-        let loaded = Self.loadConfiguration(bundle: bundle)
-        _configuration = State(initialValue: loaded.configuration)
-        _configurationError = State(initialValue: loaded.error)
-    }
+    @ObservedObject var session: SyncSession
 
     var body: some View {
-        if let configuration {
+        if let configuration = session.configuration, let model = session.model {
             SyncRootView(
                 configuration: configuration,
-                onConfigurationChange: { newConfiguration in
-                    self.configuration = newConfiguration
-                    self.configurationError = nil
-                    self.sessionID = UUID()
-                }
+                model: model,
+                onConfigurationChange: session.apply
             )
-            .id(sessionID)
+            .id(ObjectIdentifier(model))
         } else {
             SyncConfigurationFailureView(
-                message: configurationError
+                message: session.configurationError
                     ?? "This build is missing secure sync endpoints."
             )
         }
-    }
-
-    private static func loadConfiguration(
-        bundle: Bundle = .main
-    ) -> (configuration: SyncEndpointConfiguration?, error: String?) {
-        do {
-            return (try SyncEndpointConfiguration.load(bundle: bundle), nil)
-        } catch {
-            return (nil, displayMessage(for: error))
-        }
-    }
-
-    private static func displayMessage(for error: Error) -> String {
-        if let localized = error as? LocalizedError,
-           let description = localized.errorDescription
-        {
-            return description
-        }
-        return "This build cannot start private sync."
     }
 }
 
 @MainActor
 private struct SyncRootView: View {
     let configuration: SyncEndpointConfiguration
+    @ObservedObject var model: SyncAppModel
     let onConfigurationChange: (SyncEndpointConfiguration) -> Void
 
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @StateObject private var model: SyncAppModel
     @State private var presentedSheet: RelaySheet?
     @State private var isResetConfirmationPresented = false
     @State private var isUnlinkConfirmationPresented = false
-
-    init(
-        configuration: SyncEndpointConfiguration,
-        onConfigurationChange: @escaping (SyncEndpointConfiguration) -> Void
-    ) {
-        self.configuration = configuration
-        self.onConfigurationChange = onConfigurationChange
-        _model = StateObject(
-            wrappedValue: SyncAppModel(
-                relayURL: configuration.relayURL,
-                mailboxURL: configuration.mailboxURL
-            )
-        )
-    }
 
     var body: some View {
         NavigationStack {
@@ -171,7 +127,7 @@ private struct SyncRootView: View {
         .onOpenURL { url in
             model.joinPrivateSync(url: url)
         }
-        .onChange(of: scenePhase) { _, newPhase in
+        .onChange(of: scenePhase, initial: true) { _, newPhase in
             switch newPhase {
             case .active:
                 model.applicationDidBecomeActive()
@@ -233,7 +189,7 @@ private enum RelaySheet: String, Identifiable {
 
 #if DEBUG
 #Preview("Content · root") {
-    ContentView()
+    ContentView(session: SyncSession())
 }
 
 #Preview("Content · missing config") {
